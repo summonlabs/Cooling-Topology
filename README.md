@@ -1,8 +1,7 @@
 # Cooling Topology
 
 Generation-bound structural model of data-centre cooling connectivity for the
-Data Center Control Plane (DCCP). Cooling Topology is repository 26 of the DCCP
-program and is part of Tranche 3, Cooling Infrastructure Control.
+Data Center Control Plane (DCCP). 
 
 The library answers *structural* questions and nothing else. It is deliberately
 unable to say that anything is running, flowing, available, eligible or safe.
