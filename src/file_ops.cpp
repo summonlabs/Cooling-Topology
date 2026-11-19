@@ -567,13 +567,37 @@ Result<std::string> read_file(const std::string& path, std::size_t max_bytes) {
 
 #if defined(_WIN32)
   CT_TRY(wide, to_wide(path));
-  HANDLE handle = CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-  if (handle == INVALID_HANDLE_VALUE) {
+  // A writer replaces a store file atomically, and for an instant during the
+  // replacement the name cannot be opened. That is not damage: the open is
+  // repeated a bounded number of times, as the replacement itself is.
+  constexpr int kOpenAttempts = 64;
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  for (int attempt = 0;; ++attempt) {
+    handle = CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle != INVALID_HANDLE_VALUE) {
+      break;
+    }
     const DWORD error = GetLastError();
-    return Error(ErrorCode::IoError, windows_error_text("CreateFile", error)).with_subject(path);
+    if ((error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION) || attempt + 1 >= kOpenAttempts) {
+      return Error(ErrorCode::IoError, windows_error_text("CreateFile", error)).with_subject(path);
+    }
+    Sleep(1);
   }
-  std::string content(static_cast<std::size_t>(info.size), '\0');
+  // The size is taken from the open file, not from the query by path above: a
+  // writer may have replaced the file between the two, and the handle then
+  // names the new file, whose size the earlier query does not describe.
+  LARGE_INTEGER opened_size{};
+  if (GetFileSizeEx(handle, &opened_size) == 0) {
+    const DWORD error = GetLastError();
+    CloseHandle(handle);
+    return Error(ErrorCode::IoError, windows_error_text("GetFileSizeEx", error)).with_subject(path);
+  }
+  if (opened_size.QuadPart < 0 || static_cast<std::uint64_t>(opened_size.QuadPart) > max_bytes) {
+    CloseHandle(handle);
+    return Error(ErrorCode::LimitExceeded, "file exceeds the configured bound").with_subject(path);
+  }
+  std::string content(static_cast<std::size_t>(opened_size.QuadPart), '\0');
   std::size_t total = 0;
   while (total < content.size()) {
     const DWORD request = static_cast<DWORD>(std::min<std::size_t>(content.size() - total, 1u << 20));
@@ -607,7 +631,19 @@ Result<std::string> read_file(const std::string& path, std::size_t max_bytes) {
     const int error = errno;
     return Error(ErrorCode::IoError, "open failed with errno=" + std::to_string(error)).with_subject(path);
   }
-  std::string content(static_cast<std::size_t>(info.size), '\0');
+  // The size is taken from the open file, not from the query by path above: a
+  // writer may have replaced the file between the two.
+  struct stat opened {};
+  if (fstat(descriptor, &opened) != 0) {
+    const int error = errno;
+    close(descriptor);
+    return Error(ErrorCode::IoError, "fstat failed with errno=" + std::to_string(error)).with_subject(path);
+  }
+  if (opened.st_size < 0 || static_cast<std::uint64_t>(opened.st_size) > max_bytes) {
+    close(descriptor);
+    return Error(ErrorCode::LimitExceeded, "file exceeds the configured bound").with_subject(path);
+  }
+  std::string content(static_cast<std::size_t>(opened.st_size), '\0');
   std::size_t total = 0;
   while (total < content.size()) {
     const ssize_t read = ::read(descriptor, content.data() + total, content.size() - total);
