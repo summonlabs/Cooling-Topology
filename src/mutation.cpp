@@ -3,13 +3,17 @@
 
 #include "dccp/cooling_topology/mutation.hpp"
 
+#include <algorithm>
+
 #include <string>
 
 #include "dccp/cooling_topology/canonical.hpp"
+#include "validate_internal.hpp"
 
 namespace dccp::cooling_topology {
+namespace {
 
-Digest mutation_content_digest(const TopologyDraft& draft) {
+Digest content_digest_of(const TopologyDraft& draft, bool evidence_as_listed) {
   // The digest covers the *logical content* of the mutation: the facility
   // binding, the provenance and every table in canonical order. It excludes the
   // authority fields (epoch, incarnation, expected base) on purpose, so that a
@@ -19,6 +23,10 @@ Digest mutation_content_digest(const TopologyDraft& draft) {
   header.schema_version = kCanonicalSchemaVersion;
   header.facility = draft.facility;
   header.provenance = draft.provenance;
+  if (!evidence_as_listed) {
+    // As in a published generation: the order of the bindings carries no meaning.
+    std::sort(header.provenance.evidence.begin(), header.provenance.evidence.end());
+  }
 
   const Result<CanonicalTables> tables = canonical_order(draft);
   if (tables.has_value()) {
@@ -61,5 +69,15 @@ Digest mutation_content_digest(const TopologyDraft& draft) {
   }
   return digest_bytes(marker);
 }
+
+}  // namespace
+
+Digest mutation_content_digest(const TopologyDraft& draft) { return content_digest_of(draft, false); }
+
+namespace internal {
+
+Digest content_digest_as_listed(const TopologyDraft& draft) { return content_digest_of(draft, true); }
+
+}  // namespace internal
 
 }  // namespace dccp::cooling_topology

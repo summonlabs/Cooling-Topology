@@ -394,10 +394,7 @@ Result<std::optional<MilliCelsius>> read_temperature(Reader& reader, std::string
     return std::optional<MilliCelsius>();
   }
   CT_TRY(raw, reader.u64());
-  if (raw > static_cast<std::uint64_t>(INT64_MAX)) {
-    return Error(ErrorCode::QuantityOutOfRange,
-                 std::string(what) + " is outside the representable design-temperature range");
-  }
+  // Written as two's complement, so a temperature below zero is a large raw value.
   const auto signed_value = static_cast<std::int64_t>(raw);
   if (!temperature_in_range(signed_value)) {
     return Error(ErrorCode::QuantityOutOfRange,

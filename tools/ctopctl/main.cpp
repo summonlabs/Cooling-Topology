@@ -154,7 +154,8 @@ void print_posture() { std::cout << "posture: " << posture_statement() << "\n"; 
 std::string format_extref(const ExternalRef& reference) {
   const bool quoted = reference.identity.find(':') != std::string::npos ||
                       reference.identity.find('@') != std::string::npos ||
-                      reference.identity.find(' ') != std::string::npos;
+                      reference.identity.find(' ') != std::string::npos ||
+                      !is_valid_display_text(reference.identity, reference.identity.size());
   std::string out = text_of(to_token(reference.kind));
   out.push_back(':');
   out += quoted ? escape_text(reference.identity) : reference.identity;
@@ -186,8 +187,6 @@ std::string joined(const std::vector<std::string>& values, char separator) {
   }
   return out;
 }
-
-std::string joined_ids(const std::vector<NodeId>& ids) { return joined(id_texts(ids), ','); }
 
 std::string joined_or_none(const std::vector<std::string>& values, char separator) {
   const std::string text = joined(values, separator);
@@ -1264,6 +1263,14 @@ int main(int argc, char** argv) {
         if (auto error = entry.run(invocation.params)) {
           report(*error);
           return error->exit_code();
+        }
+        // An answer that did not arrive whole is no success.
+        std::cout.flush();
+        if (!std::cout) {
+          const CliError unwritten =
+              cli_failure(kExitPersistence, ErrorCode::IoError, "the output could not be written completely");
+          report(unwritten);
+          return unwritten.exit_code();
         }
         return kExitOk;
       }

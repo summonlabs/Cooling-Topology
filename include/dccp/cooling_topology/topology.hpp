@@ -59,6 +59,8 @@ struct Provenance {
   static Result<Provenance> create(std::string producer, ProvenanceOrigin origin, std::string witness,
                                    std::optional<ExternalRef> source_reference, AuthorityEpoch authority_epoch,
                                    std::vector<EvidenceBinding> evidence);
+
+  friend bool operator==(const Provenance&, const Provenance&) noexcept = default;
 };
 
 /// Identity and binding fields of one published generation.
@@ -246,6 +248,10 @@ class Topology {
   /// Builds the adjacency index and the sorted identity slot tables. Called once
   /// by every constructor; never called after the value is observable.
   void build_indices();
+
+  /// create() for a draft, and decode() for a generation that was published before.
+  static Result<Topology> assemble(TopologyGeneration generation, TopologyGeneration parent_generation,
+                                   const Digest& parent_digest, const TopologyDraft& draft, bool stored);
 
   TopologyHeader header_;
   Digest digest_{};

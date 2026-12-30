@@ -56,6 +56,53 @@ bool ref_kind_in_range(ExternalRefKind kind) noexcept {
   return static_cast<std::size_t>(kind) <= static_cast<std::size_t>(ExternalRefKind::Evidence);
 }
 
+/// What a reference must be to be read back from a stored generation.
+bool ref_is_valid(const ExternalRef& reference) noexcept {
+  return ref_kind_in_range(reference.kind) &&
+         is_valid_external_identity(reference.identity, limits::kMaxExternalIdentityBytes);
+}
+
+template <class Enum>
+bool enum_in_range(Enum value, Enum last) noexcept {
+  return static_cast<std::size_t>(value) <= static_cast<std::size_t>(last);
+}
+
+/// True when every enumerator an element declares is one of the vocabulary.
+bool attributes_in_range(const Node& node) noexcept {
+  const std::optional<CoolingMedium> medium = declared_medium(node);
+  if (medium.has_value() && !enum_in_range(*medium, CoolingMedium::Air)) {
+    return false;
+  }
+  switch (node.kind()) {
+    case NodeKind::CoolingPlant:
+      return enum_in_range(node.as_cooling_plant()->kind, PlantKind::DistrictSupply);
+    case NodeKind::Chiller:
+      return enum_in_range(node.as_chiller()->kind, ChillerKind::MagneticBearing);
+    case NodeKind::Pump:
+      return enum_in_range(node.as_pump()->kind, PumpKind::PositiveDisplacement) &&
+             enum_in_range(node.as_pump()->role, PumpRole::Jockey);
+    case NodeKind::CoolingLoop:
+      return enum_in_range(node.as_cooling_loop()->kind, LoopKind::HeatRejection);
+    case NodeKind::Cdu:
+      return enum_in_range(node.as_cdu()->kind, CduKind::InRackCdu);
+    case NodeKind::Crah:
+      return enum_in_range(node.as_crah()->placement, AirHandlerPlacement::RearDoor);
+    case NodeKind::Crac:
+      return enum_in_range(node.as_crac()->placement, AirHandlerPlacement::RearDoor);
+    case NodeKind::Manifold:
+      return enum_in_range(node.as_manifold()->kind, ManifoldKind::Combined);
+    case NodeKind::Branch:
+      return enum_in_range(node.as_branch()->kind, BranchKind::EquipmentBranch);
+    case NodeKind::ThermalZone:
+      return enum_in_range(node.as_thermal_zone()->zone_class, ZoneClass::Plenum);
+    case NodeKind::CoolingSink:
+      return enum_in_range(node.as_cooling_sink()->kind, SinkKind::FacilityLoad);
+    case NodeKind::CoolingSource:
+      return enum_in_range(node.as_cooling_source()->kind, SourceKind::ThermalStore);
+  }
+  return false;
+}
+
 std::string bounded(std::string_view text) { return std::string(text.substr(0, 96)); }
 
 std::string join_ids(const std::vector<std::string>& ids) {
@@ -74,7 +121,7 @@ std::string join_ids(const std::vector<std::string>& ids) {
 /// function of the draft.
 class Validator {
  public:
-  explicit Validator(const TopologyDraft& draft) : draft_(draft) {}
+  explicit Validator(const TopologyDraft& draft, bool stored = false) : draft_(draft), stored_(stored) {}
 
   ValidationReport run() {
     shape();
@@ -156,6 +203,21 @@ class Validator {
       }
       if (node.references.size() > limits::kMaxNodeReferences) {
         note(kError, ErrorCode::LimitExceeded, "node carries more external references than the bound", subject);
+      } else {
+        for (std::size_t index = 0; index < node.references.size(); ++index) {
+          const ExternalRef& reference = node.references[index];
+          if (!ref_is_valid(reference)) {
+            note(kError, reference.identity.empty() ? ErrorCode::MissingField : ErrorCode::InvalidUtf8,
+                 "node external reference must be a valid non-empty external identity of a declared kind", subject);
+          } else if (std::find(node.references.begin(),
+                               node.references.begin() + static_cast<std::ptrdiff_t>(index), reference) !=
+                     node.references.begin() + static_cast<std::ptrdiff_t>(index)) {
+            note(kError, ErrorCode::DuplicateField, "node declares the same external reference twice", subject);
+          }
+        }
+      }
+      if (!attributes_in_range(node)) {
+        note(kError, ErrorCode::UnknownEnumToken, "node attribute is not a declared value", subject);
       }
       if (const auto* sink = node.as_cooling_sink()) {
         if (sink->consumer.identity.empty()) {
@@ -163,6 +225,9 @@ class Validator {
         } else if (sink->consumer.kind != ExternalRefKind::Consumer) {
           note(kError, ErrorCode::InvalidArgument,
                "cooling sink consumer reference must be an ExternalRefKind::Consumer identity", subject);
+        } else if (!ref_is_valid(sink->consumer)) {
+          note(kError, ErrorCode::InvalidUtf8, "cooling sink consumer reference must be a valid external identity",
+               subject);
         }
       }
       const std::optional<MilliCelsius> temperatures[] = {declared_supply_temperature(node),
@@ -224,8 +289,7 @@ class Validator {
                "redundancy member declared spelling must be valid identifier text", subject);
         }
         if (member.failure_domain.has_value() &&
-            (member.failure_domain->identity.empty() ||
-             !is_valid_external_identity(member.failure_domain->identity, limits::kMaxExternalIdentityBytes))) {
+            !ref_is_valid(*member.failure_domain)) {
           note(kError, ErrorCode::GroupMemberMissing,
                "redundancy member failure domain must be a valid non-empty external identity", subject);
         }
@@ -297,10 +361,20 @@ class Validator {
       if (binding.subject.identity.empty() || !ref_kind_in_range(binding.subject.kind)) {
         note(kError, ErrorCode::MissingField, "evidence subject must be a non-empty external reference",
              subject);
+      } else if (!ref_is_valid(binding.subject)) {
+        note(kError, ErrorCode::InvalidUtf8, "evidence subject must be a valid external identity", subject);
       }
     }
     if (draft_.facility.identity.empty()) {
       note(kError, ErrorCode::MissingField, "draft must declare the facility it describes", "facility");
+    } else if (!ref_is_valid(draft_.facility)) {
+      note(kError, ErrorCode::InvalidUtf8, "facility reference must be a valid external identity of a declared kind",
+           "facility");
+    }
+    if (provenance.source_reference.has_value() && !ref_is_valid(*provenance.source_reference)) {
+      note(kError,
+           provenance.source_reference->identity.empty() ? ErrorCode::MissingField : ErrorCode::InvalidUtf8,
+           "provenance source reference must be a valid non-empty external identity", "provenance");
     }
     flush();
   }
@@ -415,19 +489,30 @@ class Validator {
         note(kError, ErrorCode::SelfEdge, "an edge must not connect a node to itself", subject);
       }
     }
+    // Two edges between the same ports are one connection, whichever of its
+    // names an endpoint is spelled with: counted twice it would pass for a
+    // second route.
     std::vector<std::pair<EdgeKey, std::size_t>> keys;
     keys.reserve(draft_.edges.size());
     for (std::size_t i = 0; i < draft_.edges.size(); ++i) {
-      keys.emplace_back(EdgeKey::of(draft_.edges[i]), i);
+      EdgeKey key = EdgeKey::of(draft_.edges[i]);
+      if (!stored_ && edge_from_[i] != kNoNode && edge_to_[i] != kNoNode) {
+        key.first.node = draft_.nodes[edge_from_[i]].id;
+        key.second.node = draft_.nodes[edge_to_[i]].id;
+      }
+      keys.emplace_back(std::move(key), i);
     }
-    std::sort(keys.begin(), keys.end(), [](const auto& lhs, const auto& rhs) {
+    std::sort(keys.begin(), keys.end(), [this](const auto& lhs, const auto& rhs) {
       if (lhs.first.kind != rhs.first.kind) {
         return lhs.first.kind < rhs.first.kind;
       }
       if (lhs.first.first != rhs.first.first) {
         return lhs.first.first < rhs.first.first;
       }
-      return lhs.first.second < rhs.first.second;
+      if (lhs.first.second != rhs.first.second) {
+        return lhs.first.second < rhs.first.second;
+      }
+      return draft_.edges[lhs.second].id < draft_.edges[rhs.second].id;
     });
     for (std::size_t i = 1; i < keys.size(); ++i) {
       if (keys[i].first == keys[i - 1].first) {
@@ -758,6 +843,7 @@ class Validator {
     for (const RedundancyGroup& group : draft_.groups) {
       const std::string subject = group.id.str();
       std::vector<std::uint32_t> resolved;
+      std::vector<const RedundancyMember*> declared;  // the member behind each entry of resolved
       for (const RedundancyMember& member : group.members) {
         const std::string spelling = member.declared.empty() ? member.node.str() : member.declared;
         const auto found = index_.find(member.node.value());
@@ -788,6 +874,7 @@ class Validator {
           continue;
         }
         resolved.push_back(*found);
+        declared.push_back(&member);
       }
       if (group.require_distinct_failure_domains) {
         std::vector<std::pair<std::string, std::string>> domains;
@@ -826,7 +913,7 @@ class Validator {
             if (source_sets[i].empty()) {
               note(kError, ErrorCode::GroupIndependentPathUnproven,
                    "member has no structural source, so the declared independence does not hold",
-                   subject + "/" + bounded(group.members[i].declared));
+                   subject + "/" + bounded(declared[i]->declared));
             }
             for (std::size_t j = i + 1; j < resolved.size(); ++j) {
               for (const std::uint32_t shared : source_sets[i]) {
@@ -834,7 +921,7 @@ class Validator {
                   note(kError, ErrorCode::GroupIndependentPathUnproven,
                        "members share structural source " + draft_.nodes[shared].id.str() +
                            ", so the declared independence does not hold",
-                       subject + "/" + bounded(group.members[j].declared));
+                       subject + "/" + bounded(declared[j]->declared));
                   break;
                 }
               }
@@ -925,20 +1012,13 @@ class Validator {
 
   // -- stage 12: binding ---------------------------------------------------
   void binding() {
-    std::vector<std::pair<EvidenceBinding, std::string>> bindings;
-    for (const EvidenceBinding& binding : draft_.provenance.evidence) {
-      bindings.emplace_back(binding, binding.producer);
-    }
-    std::sort(bindings.begin(), bindings.end(), [](const auto& lhs, const auto& rhs) {
-      if (lhs.first.producer != rhs.first.producer) {
-        return lhs.first.producer < rhs.first.producer;
-      }
-      return static_cast<std::uint8_t>(lhs.first.kind) < static_cast<std::uint8_t>(rhs.first.kind);
-    });
+    // The full order of the bindings, so that equal ones stand next to each other.
+    std::vector<EvidenceBinding> bindings = draft_.provenance.evidence;
+    std::sort(bindings.begin(), bindings.end());
     for (std::size_t i = 1; i < bindings.size(); ++i) {
-      if (bindings[i].first.same_binding_as(bindings[i - 1].first)) {
+      if (bindings[i].same_binding_as(bindings[i - 1])) {
         note(kError, ErrorCode::DuplicateField, "the same evidence binding is recorded twice",
-             bounded(bindings[i].first.producer));
+             bounded(bindings[i].producer));
       }
     }
     flush();
@@ -990,6 +1070,7 @@ class Validator {
   }
 
   const TopologyDraft& draft_;
+  bool stored_ = false;
   NodeIndex index_;
   GraphIndex graph_;
   std::vector<std::uint32_t> edge_from_;
@@ -1098,8 +1179,8 @@ Error primary_error(const ValidationReport& report) {
   return error;
 }
 
-Result<CanonicalTables> validate_and_order(const TopologyDraft& draft) {
-  const ValidationReport report = Topology::validate_draft(draft);
+Result<CanonicalTables> validate_and_order(const TopologyDraft& draft, bool stored) {
+  const ValidationReport report = Validator(draft, stored).run();
   if (!report.valid()) {
     return primary_error(report);
   }

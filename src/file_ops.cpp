@@ -81,6 +81,14 @@ std::string from_wide(const std::wstring& wide) {
   return narrow;
 }
 
+/// How often a refusal that passes by itself is asked again.
+constexpr int kPassingAttempts = 64;
+
+/// What Windows answers while another process replaces, removes or holds a file.
+bool is_passing_refusal(DWORD error) noexcept {
+  return error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION;
+}
+
 std::uint64_t file_size_of(HANDLE handle) {
   LARGE_INTEGER size{};
   if (GetFileSizeEx(handle, &size) == 0) {
@@ -121,6 +129,10 @@ bool is_device_name(std::string_view component) noexcept {
   const std::size_t dot = stem.find('.');
   if (dot != std::string_view::npos) {
     stem = stem.substr(0, dot);
+  }
+  // Windows also finds the device behind blanks: "nul .txt" is the device.
+  while (!stem.empty() && stem.back() == ' ') {
+    stem.remove_suffix(1);
   }
   static constexpr std::string_view kNames[] = {"con", "prn", "aux", "nul", "com1", "com2", "com3", "com4",
                                                 "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3",
@@ -305,25 +317,44 @@ Result<PathInfo> inspect_path(const std::string& path) {
   PathInfo info;
 #if defined(_WIN32)
   CT_TRY(wide, to_wide(path));
-  const DWORD attributes = GetFileAttributesW(wide.c_str());
-  if (attributes == INVALID_FILE_ATTRIBUTES) {
+  // For an instant while a writer replaces a file, its name can be neither
+  // queried nor opened. As in read_file, that is asked again.
+  DWORD attributes = INVALID_FILE_ATTRIBUTES;
+  for (int attempt = 1;; ++attempt) {
+    attributes = GetFileAttributesW(wide.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES) {
+      break;
+    }
     const DWORD error = GetLastError();
     if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
       return info;
     }
-    return Error(ErrorCode::IoError, windows_error_text("GetFileAttributes", error)).with_subject(path);
+    if (!is_passing_refusal(error) || attempt == kPassingAttempts) {
+      return Error(ErrorCode::IoError, windows_error_text("GetFileAttributes", error)).with_subject(path);
+    }
+    Sleep(1);
   }
   info.exists = true;
   info.is_directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
   info.is_reparse_point = (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
   info.is_regular = !info.is_directory && !info.is_reparse_point;
   if (info.is_regular) {
-    HANDLE handle = CreateFileW(wide.c_str(), FILE_READ_ATTRIBUTES | FILE_READ_DATA,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) {
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    for (int attempt = 1;; ++attempt) {
+      handle = CreateFileW(wide.c_str(), FILE_READ_ATTRIBUTES | FILE_READ_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+      if (handle != INVALID_HANDLE_VALUE) {
+        break;
+      }
       const DWORD error = GetLastError();
-      return Error(ErrorCode::IoError, windows_error_text("CreateFile", error)).with_subject(path);
+      if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+        return PathInfo{};  // removed since the query above
+      }
+      if (!is_passing_refusal(error) || attempt == kPassingAttempts) {
+        return Error(ErrorCode::IoError, windows_error_text("CreateFile", error)).with_subject(path);
+      }
+      Sleep(1);
     }
     BY_HANDLE_FILE_INFORMATION handle_info{};
     if (GetFileInformationByHandle(handle, &handle_info) != 0) {
@@ -519,7 +550,12 @@ Result<std::vector<std::string>> list_directory(const std::string& path) {
     }
     names.push_back(entry);
   } while (FindNextFileW(handle, &data) != 0);
+  const DWORD end = GetLastError();
   FindClose(handle);
+  if (end != ERROR_NO_MORE_FILES) {
+    // A listing that broke off is not a listing of the whole directory.
+    return Error(ErrorCode::IoError, windows_error_text("FindNextFile", end)).with_subject(path);
+  }
 #else
   DIR* directory = opendir(path.c_str());
   if (directory == nullptr) {
@@ -527,7 +563,17 @@ Result<std::vector<std::string>> list_directory(const std::string& path) {
     return Error(ErrorCode::IoError, "opendir failed with errno=" + std::to_string(error)).with_subject(path);
   }
   std::size_t entries = 0;
-  while (dirent* entry = readdir(directory)) {
+  for (;;) {
+    errno = 0;
+    const dirent* entry = readdir(directory);
+    if (entry == nullptr) {
+      if (const int error = errno; error != 0) {
+        // A listing that broke off is not a listing of the whole directory.
+        closedir(directory);
+        return Error(ErrorCode::IoError, "readdir failed with errno=" + std::to_string(error)).with_subject(path);
+      }
+      break;
+    }
     if (++entries > limits::kMaxHistoryEntries * 64u) {
       closedir(directory);
       return Error(ErrorCode::LimitExceeded, "directory holds more entries than the configured bound")
@@ -856,11 +902,15 @@ Result<void> remove_file(const std::string& path) {
   }
 #if defined(_WIN32)
   CT_TRY(wide, to_wide(path));
-  if (DeleteFileW(wide.c_str()) == 0) {
+  for (int attempt = 1; DeleteFileW(wide.c_str()) == 0; ++attempt) {
     const DWORD error = GetLastError();
-    if (error != ERROR_FILE_NOT_FOUND) {
+    if (error == ERROR_FILE_NOT_FOUND) {
+      break;
+    }
+    if (!is_passing_refusal(error) || attempt == kPassingAttempts) {
       return Error(ErrorCode::IoError, windows_error_text("DeleteFile", error)).with_subject(path);
     }
+    Sleep(1);
   }
 #else
   if (unlink(path.c_str()) != 0 && errno != ENOENT) {

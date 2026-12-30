@@ -41,7 +41,7 @@ namespace dccp::cooling_topology {
 ///   edge <edge-id> serves   <node>.<port> -> <node>.<port>
 ///   edge <edge-id> pumps    <node>.<port> -> <node>.<port>
 ///   edge <edge-id> contains <node>.<port> -> <node>.<port>
-///   edge <edge-id> depends  <node>.<port> -> <node>.<port>
+///   edge <edge-id> depends_on <node>.<port> -> <node>.<port>
 ///   alias <alias-id> <node-id-or-alias-id>
 ///   group <group-id> scope=<token> [scheme=<token>] [name=<text>] [basis=<text>]
 ///         [require-distinct-failure-domains] [require-independent-sources]
@@ -54,6 +54,8 @@ namespace dccp::cooling_topology {
 /// ExternalRefKind token; otherwise the whole token is the identity. When the
 /// token contains '@', the text after the last '@' must be a canonical unsigned
 /// decimal generation, otherwise the reference is rejected rather than guessed.
+/// An identity that contains '@' itself is therefore written with a generation,
+/// and @0 says that none is bound.
 /// <kind> for nodes is a NodeKind token, and the per-kind keys are:
 ///
 ///   cooling_plant   kind=<plant-kind> [medium=<token>]
@@ -72,7 +74,7 @@ namespace dccp::cooling_topology {
 ///   branch          kind=<branch-kind> [medium=<token>]
 ///                   [design-supply=<temp>] [max-supply=<temp>]
 ///   thermal_zone    class=<zone-class>
-///   cooling_sink    kind=<sink-kind> consumer=<text>
+///   cooling_sink    kind=<sink-kind> consumer=<identity>[@<generation>]
 ///                   [consumer-kind=<external-ref-kind>] [max-supply=<temp>]
 ///   cooling_source  kind=<source-kind> [medium=<token>] [design-supply=<temp>]
 ///
@@ -91,7 +93,8 @@ namespace dccp::cooling_topology {
 /// identifier, so the separator is unambiguous even though canonical identities
 /// themselves contain ':'. The bare spelling is exported whenever the member has
 /// no declared failure domain, so an exported document always re-parses to the
-/// same member identity.
+/// same member identity. A member may be declared by an alias: the spelling is
+/// kept and the member is the element the alias names.
 ///
 /// Only the key 'ref' may repeat inside one node record; every other key is
 /// unique and a repetition is DuplicateField.

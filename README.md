@@ -462,7 +462,7 @@ edge <edge-id> returns  <node>.<port> -> <node>.<port>
 edge <edge-id> serves   <node>.<port> -> <node>.<port>
 edge <edge-id> pumps    <node>.<port> -> <node>.<port>
 edge <edge-id> contains <node>.<port> -> <node>.<port>
-edge <edge-id> depends  <node>.<port> -> <node>.<port>
+edge <edge-id> depends_on <node>.<port> -> <node>.<port>
 alias <alias-id> <node-id>
 group <group-id> scope=<token> [scheme=<token>] [flags] <member>[@<failure-domain>] ...
 changeover <group-id> max=<n> <node>.<port> ...
@@ -514,8 +514,11 @@ SYNTHETIC (a simulated facility topology).
 
 ## Validation performed
 
-The test suite is a single executable that runs every proof obligation to
-completion and reports its own findings. All of the following was observed on
+The test suite is the executable `cooling_topology_tests`, which runs the proof
+obligations of the library to completion and reports its own findings, and one
+program per subject under `tests/contract`, which holds the statements of this
+document against the library, the tool, the examples and the benchmark. All of
+the following was observed on
 the development host: Windows x64, MSVC 19.44
 (Visual Studio 2022 Build Tools 17.14) and CMake 4.3.2, with the generator
 "Visual Studio 17 2022".
@@ -525,7 +528,8 @@ the development host: Windows x64, MSVC 19.44
 | Release | zero compiler diagnostics under `/W4 /WX /permissive- /utf-8 /Zc:__cplusplus /EHsc` | 206 tests, 0 failing checks (10 consecutive runs) |
 | Debug | zero compiler diagnostics | 206 tests, 0 failing checks |
 | Release, AddressSanitizer | zero compiler diagnostics | 206 tests, 0 failing checks, no sanitizer report |
-| `ctest --output-on-failure` | - | 1/1 test passed |
+| Release, GCC 14.2 and Clang 19.1 (MinGW-w64) | zero compiler diagnostics under `-Wall -Wextra -Wpedantic -Werror` and the further warnings of `CMakeLists.txt` | 206 tests, 0 failing checks |
+| `ctest --output-on-failure` | - | 16/16 tests passed in every configuration above |
 
 The same suite passes with `--seed=1`, `--seed=987654321` and
 `--seed=123456789012345`; randomized cases derive their seed from the run seed

@@ -9,6 +9,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -159,7 +161,9 @@ Result<KeyValues> split_key_values(const std::vector<std::string>& tokens, std::
   for (std::size_t index = first; index < tokens.size(); ++index) {
     const std::string& token = tokens[index];
     const std::size_t equals = token.find('=');
-    if (equals == std::string::npos || equals == 0) {
+    // A member is told from a key by its '@', which no key has: the failure
+    // domain behind it may hold a '=' of its own.
+    if (equals == std::string::npos || equals == 0 || (allow_flags && token.find('@') < equals)) {
       if (!allow_flags) {
         return Error(ErrorCode::MalformedRecord, "expected a key=value token, found a bare token")
             .with_subject(token.substr(0, 64));
@@ -191,6 +195,7 @@ Result<std::string> require_key(const KeyValues& values, std::string_view key) {
   return *value;
 }
 
+/// The keys every node record may carry. The other records name theirs.
 constexpr std::string_view kCommonKeys[] = {"name", "ref"};
 
 bool key_is_common(std::string_view key) noexcept {
@@ -202,10 +207,11 @@ bool key_is_common(std::string_view key) noexcept {
   return false;
 }
 
-Result<void> reject_unknown_keys(const KeyValues& values, const std::vector<std::string_view>& allowed) {
+Result<void> reject_unknown_keys(const KeyValues& values, const std::vector<std::string_view>& allowed,
+                                 bool node_record = false) {
   for (const auto& pair : values.pairs) {
     const std::string_view key(pair.first);
-    if (key_is_common(key)) {
+    if (node_record && key_is_common(key)) {
       continue;
     }
     bool known = false;
@@ -355,7 +361,7 @@ Result<Node> parse_node(const std::vector<std::string>& tokens, std::size_t line
       default:
         return {"kind", "medium", "design-supply", "max-supply"};
     }
-  }()));
+  }(), true));
 
   NodeAttributes attributes;
   switch (kind) {
@@ -485,8 +491,10 @@ Result<Node> parse_node(const std::vector<std::string>& tokens, std::size_t line
         consumer_kind = kind_parsed;
       }
       CT_TRY(identity, require_key(values, "consumer"));
+      // The kind has its own key here, so the text is the identity as it stands,
+      // up to the generation behind the last '@'.
       CT_TRY(consumer, parse_extref(identity));
-      CT_TRY(rebuilt, ExternalRef::create(consumer_kind, identity, consumer.generation));
+      CT_TRY(rebuilt, ExternalRef::create(consumer_kind, identity.substr(0, identity.rfind('@')), consumer.generation));
       value.consumer = std::move(rebuilt);
       CT_TRY(maximum, optional_temperature(values, "max-supply"));
       value.max_acceptable_supply_temperature = maximum;
@@ -546,7 +554,7 @@ Result<RedundancyGroup> parse_group(const std::vector<std::string>& tokens, std:
   }
   CT_TRY(id, RedundancyGroupId::parse(tokens[1]));
   CT_TRY(values, split_key_values(tokens, 2, true));
-  CT_TRYV(reject_unknown_keys(values, {"scheme", "scope", "basis"}));
+  CT_TRYV(reject_unknown_keys(values, {"scheme", "scope", "name", "basis"}));
   CT_TRY(scope_token, require_key(values, "scope"));
   CT_TRY(scope, parse_redundancy_scope(scope_token));
   RedundancyScheme scheme = RedundancyScheme::N;
@@ -598,7 +606,7 @@ Result<ChangeoverGroup> parse_changeover(const std::vector<std::string>& tokens,
   }
   CT_TRY(id, ChangeoverGroupId::parse(tokens[1]));
   CT_TRY(values, split_key_values(tokens, 2, true));
-  CT_TRYV(reject_unknown_keys(values, {"max"}));
+  CT_TRYV(reject_unknown_keys(values, {"max", "name"}));
   CT_TRY(max_token, require_key(values, "max"));
   CT_TRY(max_concurrent, parse_uint64(max_token, UINT32_MAX));
   std::string display_name;
@@ -654,19 +662,20 @@ std::string render_temperature(const std::optional<MilliCelsius>& value) {
   return text;
 }
 
-std::string render_medium(const std::optional<CoolingMedium>& value) {
-  return value.has_value() ? std::string(to_token(*value)) : std::string();
-}
-
-std::string extref_text(const ExternalRef& reference) {
-  std::string out = std::string(to_token(reference.kind));
-  out += ':';
-  out += reference.identity;
-  if (reference.generation.bound()) {
+/// The identity with its generation. The text behind the last '@' is always
+/// read as the generation, so an identity that holds an '@' is written with
+/// one, also when none is bound (generation 0).
+std::string identity_text(const ExternalRef& reference) {
+  std::string out = reference.identity;
+  if (reference.generation.bound() || reference.identity.find('@') != std::string::npos) {
     out += '@';
     out += std::to_string(reference.generation.value());
   }
   return out;
+}
+
+std::string extref_text(const ExternalRef& reference) {
+  return std::string(to_token(reference.kind)) + ':' + identity_text(reference);
 }
 
 bool extref_needs_quoting(const ExternalRef& reference) {
@@ -685,6 +694,7 @@ Result<TopologyDraft> parse_import(std::string_view text, ImportStats* stats) {
   }
   TopologyDraft draft;
   ImportStats counted;
+  std::unordered_set<std::string> node_ids;
   bool facility_seen = false;
   bool provenance_seen = false;
 
@@ -787,6 +797,9 @@ Result<TopologyDraft> parse_import(std::string_view text, ImportStats* stats) {
           observation = ObservationSequence(parsed);
         }
         CT_TRY(binding, EvidenceBinding::create(kind, std::move(producer), subject, generation, observation));
+        if (draft.provenance.evidence.size() >= limits::kMaxEvidenceBindings) {
+          return Error(ErrorCode::LimitExceeded, "document declares more evidence bindings than the documented bound");
+        }
         for (const EvidenceBinding& existing : draft.provenance.evidence) {
           if (existing.same_binding_as(binding)) {
             return line_error(Error(ErrorCode::DuplicateField, "the same evidence binding is already recorded"),
@@ -797,11 +810,9 @@ Result<TopologyDraft> parse_import(std::string_view text, ImportStats* stats) {
         ++counted.evidence;
       } else if (command == "node") {
         CT_TRY(node, parse_node(tokens, line_number));
-        for (const Node& existing : draft.nodes) {
-          if (existing.id == node.id) {
-            return line_error(Error(ErrorCode::DuplicateIdentifier, "node identity is declared twice"),
-                              line_number);
-          }
+        if (!node_ids.insert(node.id.str()).second) {
+          return line_error(Error(ErrorCode::DuplicateIdentifier, "node identity is declared twice"),
+                            line_number);
         }
         draft.nodes.push_back(std::move(node));
         ++counted.nodes;
@@ -840,6 +851,20 @@ Result<TopologyDraft> parse_import(std::string_view text, ImportStats* stats) {
   if (!provenance_seen) {
     return Error(ErrorCode::MissingField, "import document does not declare provenance");
   }
+  // A member keeps the spelling it was declared with and names the element
+  // itself, also when it was declared by an alias.
+  std::unordered_map<std::string, NodeId> targets;
+  for (const Alias& alias : draft.aliases) {
+    targets.emplace(alias.id.str(), alias.target);
+  }
+  for (RedundancyGroup& group : draft.groups) {
+    for (RedundancyMember& member : group.members) {
+      const auto target = targets.find(member.node.str());
+      if (target != targets.end() && node_ids.count(member.node.str()) == 0) {
+        member.node = target->second;
+      }
+    }
+  }
   if (stats != nullptr) {
     *stats = counted;
   }
@@ -864,8 +889,10 @@ std::string export_import(const Topology& topology) {
   out += escape_text(provenance.producer);
   out += " origin=";
   out += to_token(provenance.origin);
-  out += " witness=";
-  out += escape_text(provenance.witness);
+  if (!provenance.witness.empty()) {  // a key without a value is refused
+    out += " witness=";
+    out += escape_text(provenance.witness);
+  }
   if (provenance.source_reference.has_value()) {
     out += " source=";
     out += escape_text(extref_text(*provenance.source_reference));
@@ -1055,10 +1082,7 @@ std::string export_import(const Topology& topology) {
         out += " consumer-kind=";
         out += to_token(value.consumer.kind);
         out += " consumer=";
-        out += render_text_value(value.consumer.identity +
-                                 (value.consumer.generation.bound()
-                                      ? "@" + std::to_string(value.consumer.generation.value())
-                                      : std::string()));
+        out += render_text_value(identity_text(value.consumer));
         if (value.max_acceptable_supply_temperature.has_value()) {
           out += " max-supply=";
           out += render_temperature(value.max_acceptable_supply_temperature);

@@ -19,7 +19,49 @@
 namespace dccp::cooling_topology {
 namespace {
 
-using Field = std::pair<std::string, std::string>;
+/// One compared property. For a list the value is its length and the content
+/// everything in it: a list can change while its length does not.
+struct Field {
+  std::string name;
+  std::string value;
+  std::string content = {};
+};
+
+std::string reference_text(const ExternalRef& reference) {
+  return std::string(to_token(reference.kind)) + ":" + escape_text(reference.identity) + "@" +
+         std::to_string(reference.generation.value());
+}
+
+/// What an element is within its kind, in the vocabulary of that kind.
+std::string type_text(const Node& node) {
+  switch (node.kind()) {
+    case NodeKind::CoolingPlant:
+      return std::string(to_token(node.as_cooling_plant()->kind));
+    case NodeKind::Chiller:
+      return std::string(to_token(node.as_chiller()->kind));
+    case NodeKind::Pump:
+      return std::string(to_token(node.as_pump()->kind));
+    case NodeKind::CoolingLoop:
+      return std::string(to_token(node.as_cooling_loop()->kind));
+    case NodeKind::Cdu:
+      return std::string(to_token(node.as_cdu()->kind));
+    case NodeKind::Crah:
+      return std::string(to_token(node.as_crah()->placement));
+    case NodeKind::Crac:
+      return std::string(to_token(node.as_crac()->placement));
+    case NodeKind::Manifold:
+      return std::string(to_token(node.as_manifold()->kind));
+    case NodeKind::Branch:
+      return std::string(to_token(node.as_branch()->kind));
+    case NodeKind::ThermalZone:
+      return std::string(to_token(node.as_thermal_zone()->zone_class));
+    case NodeKind::CoolingSink:
+      return std::string(to_token(node.as_cooling_sink()->kind));
+    case NodeKind::CoolingSource:
+      return std::string(to_token(node.as_cooling_source()->kind));
+  }
+  return "-";
+}
 
 std::string field_value(const std::optional<CoolingMedium>& medium) {
   return medium.has_value() ? std::string(to_token(*medium)) : std::string("-");
@@ -31,57 +73,77 @@ std::string field_value(const std::optional<MilliCelsius>& temperature) {
 
 std::vector<Field> node_fields(const Node& node) {
   std::vector<Field> fields;
-  fields.emplace_back("kind", std::string(to_token(node.kind())));
-  fields.emplace_back("name", escape_text(node.display_name));
-  fields.emplace_back("medium", field_value(declared_medium(node)));
-  fields.emplace_back("design-supply", field_value(declared_supply_temperature(node)));
-  fields.emplace_back("max-supply", field_value(declared_max_supply_temperature(node)));
-  fields.emplace_back("references", std::to_string(node.references.size()));
+  fields.push_back(Field{"kind", std::string(to_token(node.kind()))});
+  fields.push_back(Field{"name", escape_text(node.display_name)});
+  fields.push_back(Field{"medium", field_value(declared_medium(node))});
+  fields.push_back(Field{"design-supply", field_value(declared_supply_temperature(node))});
+  fields.push_back(Field{"max-supply", field_value(declared_max_supply_temperature(node))});
+  std::string references;
+  for (const ExternalRef& reference : node.references) {
+    references += (references.empty() ? "" : " ") + reference_text(reference);
+  }
+  fields.push_back(Field{"references", std::to_string(node.references.size()), "[" + references + "]"});
+  fields.push_back(Field{"type", type_text(node)});
+  const PumpAttributes* pump = node.as_pump();
+  fields.push_back(Field{"role", pump == nullptr ? std::string("-") : std::string(to_token(pump->role))});
+  const CoolingSinkAttributes* sink = node.as_cooling_sink();
+  fields.push_back(Field{"consumer", sink == nullptr ? std::string("-") : reference_text(sink->consumer)});
   return fields;
 }
 
 std::vector<Field> edge_fields(const Edge& edge) {
   std::vector<Field> fields;
-  fields.emplace_back("kind", std::string(to_token(edge.kind)));
-  fields.emplace_back("from", edge.from.node.str() + "." + std::string(to_token(edge.from.port)));
-  fields.emplace_back("to", edge.to.node.str() + "." + std::string(to_token(edge.to.port)));
+  fields.push_back(Field{"kind", std::string(to_token(edge.kind))});
+  fields.push_back(Field{"from", edge.from.node.str() + "." + std::string(to_token(edge.from.port))});
+  fields.push_back(Field{"to", edge.to.node.str() + "." + std::string(to_token(edge.to.port))});
   return fields;
 }
 
 std::vector<Field> group_fields(const RedundancyGroup& group) {
   std::vector<Field> fields;
-  fields.emplace_back("scheme", std::string(to_token(group.scheme)));
-  fields.emplace_back("scope", std::string(to_token(group.scope)));
-  fields.emplace_back("name", escape_text(group.display_name));
-  fields.emplace_back("members", std::to_string(group.members.size()));
-  fields.emplace_back("distinct-failure-domains",
-                      group.require_distinct_failure_domains ? "true" : "false");
-  fields.emplace_back("independent-sources", group.require_independent_sources ? "true" : "false");
+  fields.push_back(Field{"scheme", std::string(to_token(group.scheme))});
+  fields.push_back(Field{"scope", std::string(to_token(group.scope))});
+  fields.push_back(Field{"name", escape_text(group.display_name)});
+  std::string members;
+  for (const RedundancyMember& member : group.members) {
+    members += (members.empty() ? "" : " ") + member.node.str() + "=" + escape_text(member.declared) + "/" +
+               (member.failure_domain.has_value() ? reference_text(*member.failure_domain) : std::string("-"));
+  }
+  fields.push_back(Field{"members", std::to_string(group.members.size()), "[" + members + "]"});
+  fields.push_back(Field{"basis", escape_text(group.basis)});
+  fields.push_back(Field{"distinct-failure-domains",
+                      group.require_distinct_failure_domains ? "true" : "false"});
+  fields.push_back(Field{"independent-sources", group.require_independent_sources ? "true" : "false"});
   return fields;
 }
 
 std::vector<Field> changeover_fields(const ChangeoverGroup& group) {
   std::vector<Field> fields;
-  fields.emplace_back("name", escape_text(group.display_name));
-  fields.emplace_back("members", std::to_string(group.members.size()));
-  fields.emplace_back("max-concurrent", std::to_string(group.max_concurrent));
+  std::string members;
+  for (const Endpoint& member : group.members) {
+    members += (members.empty() ? "" : " ") + member.node.str() + "." + std::string(to_token(member.port));
+  }
+  fields.push_back(Field{"name", escape_text(group.display_name)});
+  fields.push_back(Field{"members", std::to_string(group.members.size()), "[" + members + "]"});
+  fields.push_back(Field{"max-concurrent", std::to_string(group.max_concurrent)});
   return fields;
 }
 
 std::string describe_field_change(const std::vector<Field>& before, const std::vector<Field>& after) {
   std::string detail;
   for (std::size_t index = 0; index < before.size() && index < after.size(); ++index) {
-    if (before[index].second == after[index].second) {
+    const bool same_value = before[index].value == after[index].value;
+    if (same_value && before[index].content == after[index].content) {
       continue;
     }
     if (!detail.empty()) {
       detail += ", ";
     }
-    detail += before[index].first;
+    detail += before[index].name;
     detail += '=';
-    detail += before[index].second;
+    detail += same_value ? before[index].content : before[index].value;
     detail += "->";
-    detail += after[index].second;
+    detail += same_value ? after[index].content : after[index].value;
   }
   return detail;
 }
@@ -183,10 +245,6 @@ Result<TopologyDiff> diff_topologies(const Topology& before, const Topology& aft
              DiffChangeKind::ChangeoverAdded, DiffChangeKind::ChangeoverRemoved,
              DiffChangeKind::ChangeoverChanged, diff.entries, nullptr);
 
-  if (diff.entries.size() > limits::kMaxDiffEntries) {
-    diff.entries.resize(limits::kMaxDiffEntries);
-    diff.impact.truncated = true;
-  }
   std::sort(diff.entries.begin(), diff.entries.end(), [](const DiffEntry& lhs, const DiffEntry& rhs) {
     if (lhs.kind != rhs.kind) {
       return lhs.kind < rhs.kind;
@@ -196,6 +254,11 @@ Result<TopologyDiff> diff_topologies(const Topology& before, const Topology& aft
     }
     return lhs.detail < rhs.detail;
   });
+  // Cut behind the sort, so that what is left is a prefix of the documented order.
+  if (diff.entries.size() > limits::kMaxDiffEntries) {
+    diff.entries.resize(limits::kMaxDiffEntries);
+    diff.impact.truncated = true;
+  }
 
   // Structural impact is evaluated on the "after" generation only: it answers
   // which elements are left without a structural supply or service route, and it

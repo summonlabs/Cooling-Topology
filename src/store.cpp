@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -42,6 +43,7 @@
 #include "dccp/cooling_topology/limits.hpp"
 #include "dccp/cooling_topology/version.hpp"
 #include "file_ops.hpp"
+#include "validate_internal.hpp"
 
 namespace dccp::cooling_topology {
 namespace {
@@ -686,6 +688,22 @@ Result<Topology> load_generation_file(const std::string& path) {
 // Store::Impl
 // ---------------------------------------------------------------------------
 
+namespace {
+
+/// What happens to manifest.prev when the head record is written.
+enum class PreviousRecord : std::uint8_t {
+  Keep,     ///< it stays as it is: the current record is not to be trusted
+  Move,     ///< a publication: the current record becomes the previous one
+  Refresh,  ///< an open: it keeps its publication and takes over the writer counters
+};
+
+/// True when a file could not be read at this moment. That says nothing about
+/// its content, so it is never taken for damage: nothing is adopted instead of
+/// it and nothing is moved aside.
+bool unreadable_now(const Error& error) noexcept { return error.code() == ErrorCode::IoError; }
+
+}  // namespace
+
 struct Store::Impl {
   StoreOptions options;
   std::string root;
@@ -703,6 +721,13 @@ struct Store::Impl {
   /// handle is never returned in this state: open() either commits the repaired
   /// manifest or fails, and recover() clears it once the adoption is committed.
   bool recovering_manifest = false;
+  /// Set when an attempt of this handle was committed but its record could not
+  /// be marked accepted; the next publication settles it first.
+  bool unsettled_attempts = false;
+
+  /// One attempt to open a store. manifest_seen receives the bytes of the head
+  /// record the attempt was based on.
+  static Result<Store> open_once(const StoreOptions& options, std::string& manifest_seen);
 
   std::string manifest_path() const { return join(root, kManifestFile); }
   std::string manifest_previous_path() const { return join(root, kManifestPreviousFile); }
@@ -741,7 +766,20 @@ struct Store::Impl {
     if (!internal::create_directory(quarantine_path).has_value()) {
       return false;
     }
-    return internal::atomic_replace(join(quarantine_path, name), join(generations_path, name), false).has_value();
+    // Content that is already there under this name stays: quarantine keeps
+    // everything it was ever given.
+    std::string kept = join(quarantine_path, name);
+    for (std::size_t copy = 2;; ++copy) {
+      const auto taken = internal::path_exists(kept);
+      if (!taken.has_value()) {
+        return false;
+      }
+      if (!taken.value()) {
+        break;
+      }
+      kept = join(quarantine_path, name + "." + std::to_string(copy));
+    }
+    return internal::atomic_replace(kept, join(generations_path, name), false).has_value();
   }
 
   /// Every generation file present, ascending. A file whose name does not match
@@ -765,8 +803,39 @@ struct Store::Impl {
     return result;
   }
 
-  Result<std::string> find_generation_path(const TopologyGeneration& generation) const {
+  /// Moves every generation file whose content cannot be verified into the
+  /// quarantine and returns how many were moved.
+  std::size_t quarantine_unverifiable() {
+    std::size_t moved = 0;
+    const auto names = internal::list_directory(generations_path);
+    if (!names.has_value()) {
+      return moved;
+    }
+    for (const std::string& name : names.value()) {
+      if (generation_of_file_name(name).has_value()) {
+        const auto topology = load_generation_file(join(generations_path, name));
+        if (topology.has_value() || unreadable_now(topology.error())) {
+          continue;
+        }
+      }
+      if (quarantine_generation(name)) {
+        ++moved;
+      }
+    }
+    return moved;
+  }
+
+  /// The file of a generation. When the digest is known, the file named after
+  /// it is preferred to any other file that claims the same number.
+  Result<std::string> find_generation_path(const TopologyGeneration& generation,
+                                           const Digest* digest = nullptr) const {
     CT_TRY(names, internal::list_directory(generations_path));
+    if (digest != nullptr) {
+      const std::string wanted = generation_file_name(generation, *digest);
+      if (std::find(names.begin(), names.end(), wanted) != names.end()) {
+        return join(generations_path, wanted);
+      }
+    }
     for (const std::string& name : names) {
       CT_TRY(number, generation_of_file_name(name));
       if (number == generation) {
@@ -780,7 +849,7 @@ struct Store::Impl {
   /// Writes the head record atomically. The commit point of a publication is
   /// the atomic replacement of the head manifest; everything else here only
   /// prepares for it.
-  Result<void> write_manifest(const Manifest& value, bool keep_previous, bool durable) {
+  Result<void> write_manifest(const Manifest& value, PreviousRecord previous, bool durable) {
     CT_TRY(content, serialize_manifest(value));
     const std::string staged = join(root, "manifest.tmp");
     if (partial_manifest_crash_selected(options.enable_fault_injection)) {
@@ -790,16 +859,38 @@ struct Store::Impl {
       internal::terminate_process_now(97);
     }
     CT_TRYV(internal::write_file(staged, content, durable));
-    if (keep_previous) {
+    if (previous != PreviousRecord::Keep) {
       fault_here(options.enable_fault_injection, kCrashBeforeManifestPrevious,
                  kCrashBeforeManifestPreviousPublication);
-      const auto existing = internal::read_file(manifest_path(), limits::kMaxManifestBytes);
       // The previous-publication slot is only ever filled with a manifest that
       // parses: copying damaged content there would destroy the very fallback
       // that recovery depends on.
+      std::string content_of_previous;
+      const auto existing = internal::read_file(manifest_path(), limits::kMaxManifestBytes);
       if (existing.has_value() && parse_manifest(existing.value()).has_value()) {
+        content_of_previous = existing.value();
+      }
+      if (previous == PreviousRecord::Refresh) {
+        // Opening a store publishes nothing, so the previous publication stays
+        // the previous one. Only the writer counters move on: an adoption of
+        // this record must never hand out an epoch a writer already had.
+        const auto kept = internal::read_file(manifest_previous_path(), limits::kMaxManifestBytes);
+        if (!kept.has_value() && unreadable_now(kept.error())) {
+          return kept.error();
+        }
+        if (kept.has_value()) {
+          if (const auto parsed = parse_manifest(kept.value()); parsed.has_value()) {
+            Manifest refreshed = parsed.value();
+            refreshed.epoch = std::max(refreshed.epoch, value.epoch);
+            refreshed.incarnation = std::max(refreshed.incarnation, value.incarnation);
+            CT_TRY(refreshed_content, serialize_manifest(refreshed));
+            content_of_previous = refreshed_content;
+          }
+        }
+      }
+      if (!content_of_previous.empty()) {
         const std::string previous_staged = join(root, "manifest.prev.tmp");
-        CT_TRYV(internal::write_file(previous_staged, existing.value(), durable));
+        CT_TRYV(internal::write_file(previous_staged, content_of_previous, durable));
         CT_TRYV(internal::atomic_replace(manifest_previous_path(), previous_staged, durable));
       }
       fault_here(options.enable_fault_injection, kCrashAfterManifestPrevious,
@@ -884,6 +975,62 @@ struct Store::Impl {
     return CommitSequence{};
   }
 
+  /// The digest this store committed under a generation number, when its head
+  /// record still knows it.
+  std::optional<Digest> committed_digest(const TopologyGeneration& generation) const {
+    if (generation.published() && generation == manifest.head) {
+      return manifest.head_digest;
+    }
+    for (const RetainedGeneration& entry : manifest.retained) {
+      if (entry.generation == generation) {
+        return entry.digest;
+      }
+    }
+    return std::nullopt;
+  }
+
+  /// Brings the attempt records in line with the committed history. An attempt
+  /// that was committed before it could be marked is marked accepted, and the
+  /// record of an attempt whose generation is not part of the history is
+  /// removed: answering it as a replay would report a generation nobody can
+  /// load. Only a writer does this, and a record it cannot read stays.
+  void settle_attempt_records(bool durable) {
+    unsettled_attempts = false;
+    const auto names = internal::list_directory(idempotency_path);
+    if (!names.has_value()) {
+      return;
+    }
+    for (const std::string& name : names.value()) {
+      const std::string path = join(idempotency_path, name);
+      const auto bytes = internal::read_file(path, limits::kMaxIdempotencyRecordBytes);
+      if (!bytes.has_value()) {
+        continue;
+      }
+      const auto parsed = parse_idempotency(bytes.value());
+      if (!parsed.has_value()) {
+        continue;
+      }
+      IdempotencyRecord record = parsed.value();
+      const std::optional<Digest> committed = committed_digest(record.generation);
+      const bool confirmed = committed.has_value() && *committed == record.generation_digest;
+      if (record.state == IdempotencyState::Accepted) {
+        if (record.generation > manifest.head || (committed.has_value() && !confirmed)) {
+          (void)internal::remove_file(path);
+        }
+        continue;
+      }
+      if (!confirmed) {
+        (void)internal::remove_file(path);
+        continue;
+      }
+      record.state = IdempotencyState::Accepted;
+      const auto accepted = serialize_idempotency(record);
+      if (!accepted.has_value() || !write_record_atomically(path, accepted.value(), durable).has_value()) {
+        unsettled_attempts = true;
+      }
+    }
+  }
+
   /// The retained window a publication of the new generation records: the new
   /// head plus every generation the previous manifest recorded that is still at
   /// or above the floor that publication establishes. The result stays strictly
@@ -958,6 +1105,9 @@ Result<Store> Store::create(const StoreOptions& options, StoreId store_id, const
   if (facility.kind != ExternalRefKind::Facility) {
     return Error(ErrorCode::InvalidArgument, "a store is bound to a facility reference");
   }
+  // A reference assembled by hand is checked like a created one: the head record
+  // would otherwise hold a binding no later open could read.
+  CT_TRY(bound_facility, ExternalRef::create(facility.kind, facility.identity, facility.generation));
   CT_TRYV(validate_store_bounds(options));
   // The root is canonicalized for the lifetime of the handle: absolute, one
   // separator, no parent component and no reparse point on any existing
@@ -990,16 +1140,30 @@ Result<Store> Store::create(const StoreOptions& options, StoreId store_id, const
   CT_TRYV(internal::create_directories(impl.root));
 
   // The writer lock is taken once, before any durable record is written, and is
-  // released by close(). It is never taken recursively.
-  if (impl.writable) {
-    CT_TRY(lock, internal::FileLock::acquire(impl.lock_path(), "fresh"));
-    impl.lock = std::move(lock);
-  }
+  // released by close(). It is never taken recursively. Creating writes, so a
+  // handle that will only read holds the lock until the store is complete.
+  CT_TRY(lock, internal::FileLock::acquire(impl.lock_path(), "fresh"));
+  impl.lock = std::move(lock);
+  // The head record is written last and completes the creation. What a creation
+  // that was interrupted before leaves behind holds nothing and is taken over.
   CT_TRY(names, internal::list_directory(impl.root));
   for (const std::string& name : names) {
-    if (name != kLockFile) {
-      return Error(ErrorCode::StoreNotEmpty, "the store directory already holds content").with_subject(name);
+    if (name == kLockFile || name == "manifest.tmp" || name == "floor.tmp") {
+      continue;
     }
+    if (name == kGenerationsDir || name == kIdempotencyDir || name == kStagingDir) {
+      const auto content = internal::list_directory(join(impl.root, name));
+      if (content.has_value() && content.value().empty()) {
+        continue;
+      }
+    }
+    if (name == kFloorFile) {
+      const auto floor = impl.read_floor();
+      if (floor.has_value() && !floor.value().published()) {
+        continue;
+      }
+    }
+    return Error(ErrorCode::StoreNotEmpty, "the store directory already holds content").with_subject(name);
   }
 
   CT_TRYV(internal::create_directory(impl.generations_path));
@@ -1011,17 +1175,44 @@ Result<Store> Store::create(const StoreOptions& options, StoreId store_id, const
   // against epoch 0 is always refused.
   impl.manifest = Manifest{};
   impl.manifest.store_id = store_id;
-  impl.manifest.facility = facility;
+  impl.manifest.facility = bound_facility;
   impl.manifest.epoch = WriterEpoch(1);
   impl.manifest.incarnation = WriterIncarnation(1);
-  CT_TRYV(impl.write_manifest(impl.manifest, false, options.durable_flush));
   CT_TRYV(impl.write_floor(TopologyGeneration{}, options.durable_flush));
+  CT_TRYV(impl.write_manifest(impl.manifest, PreviousRecord::Keep, options.durable_flush));
+  if (!impl.writable) {
+    CT_TRYV(impl.lock.release());
+  }
   impl.open = true;
   impl.open_state = StoreOpenState::Fresh;
   return store;
 }
 
 Result<Store> Store::open(const StoreOptions& options) {
+  // A reader takes no lock, so a writer may publish between two of its reads,
+  // and what it then sees are pieces of two different states. An answer other
+  // than a plain open therefore only counts when the head record is still the
+  // one it was based on; otherwise the store is read again.
+  constexpr int kReadAttempts = 64;
+  for (int attempt = 1;; ++attempt) {
+    std::string manifest_seen;
+    Result<Store> opened = Impl::open_once(options, manifest_seen);
+    if (options.mode == StoreMode::ReadWrite || attempt == kReadAttempts ||
+        (opened.has_value() && opened.value().open_state() != StoreOpenState::Recovered)) {
+      return opened;
+    }
+    const auto root = internal::canonicalize_store_root(options.root);
+    if (!root.has_value()) {
+      return opened;
+    }
+    const auto now = internal::read_file(join(root.value(), kManifestFile), limits::kMaxManifestBytes);
+    if (!now.has_value() || now.value() == manifest_seen) {
+      return opened;
+    }
+  }
+}
+
+Result<Store> Store::Impl::open_once(const StoreOptions& options, std::string& manifest_seen) {
   CT_TRYV(validate_store_bounds(options));
   // The same canonical root the store was created with, so that a reopen - or a
   // second process using a different spelling of the same directory - addresses
@@ -1059,6 +1250,7 @@ Result<Store> Store::open(const StoreOptions& options) {
   bool manifest_loaded = false;
   const auto manifest_bytes = internal::read_file(impl.manifest_path(), limits::kMaxManifestBytes);
   if (manifest_bytes.has_value()) {
+    manifest_seen = manifest_bytes.value();
     const auto parsed = parse_manifest(manifest_bytes.value());
     if (parsed.has_value()) {
       impl.manifest = parsed.value();
@@ -1066,14 +1258,17 @@ Result<Store> Store::open(const StoreOptions& options) {
     } else {
       manifest_error = parsed.error().to_string();
     }
+  } else if (unreadable_now(manifest_bytes.error())) {
+    return manifest_bytes.error();
   } else {
     manifest_error = manifest_bytes.error().to_string();
   }
 
   CT_TRY(floor_file_present, internal::path_exists(impl.floor_path()));
   if (floor_file_present) {
+    // The higher of the two records counts: neither of them can lower the floor.
     CT_TRY(floor, impl.read_floor());
-    impl.manifest.floor = floor;
+    impl.manifest.floor = std::max(impl.manifest.floor, floor);
   } else if (manifest_loaded && impl.manifest.head.published()) {
     return Error(ErrorCode::IntegrityFailure,
                  "the durable generation floor is missing while a published head exists; the rollback guard cannot "
@@ -1087,9 +1282,15 @@ Result<Store> Store::open(const StoreOptions& options) {
         .with_subject(std::to_string(impl.manifest.head.value()));
   }
   if (manifest_loaded && impl.manifest.head.published()) {
-    const auto head_path = impl.find_generation_path(impl.manifest.head);
+    const auto head_path = impl.find_generation_path(impl.manifest.head, &impl.manifest.head_digest);
+    if (!head_path.has_value() && head_path.error().code() != ErrorCode::GenerationNotRetained) {
+      return head_path.error();
+    }
     if (head_path.has_value()) {
       const auto head_topology = load_generation_file(head_path.value());
+      if (!head_topology.has_value() && unreadable_now(head_topology.error())) {
+        return head_topology.error();
+      }
       if (head_topology.has_value() && head_topology.value().digest() == impl.manifest.head_digest &&
           head_topology.value().generation() == impl.manifest.head) {
         head_verified = true;
@@ -1110,6 +1311,9 @@ Result<Store> Store::open(const StoreOptions& options) {
     // never anything below the durable floor.
     const auto previous_bytes = internal::read_file(impl.manifest_previous_path(), limits::kMaxManifestBytes);
     if (!previous_bytes.has_value()) {
+      if (unreadable_now(previous_bytes.error())) {
+        return previous_bytes.error();
+      }
       CT_TRY(manifest_present, internal::path_exists(impl.manifest_path()));
       if (manifest_loaded || manifest_present) {
         return Error(ErrorCode::HeadCorrupt,
@@ -1124,15 +1328,19 @@ Result<Store> Store::open(const StoreOptions& options) {
                    "the durable generation floor is missing, so the retained previous publication cannot be checked "
                    "against it");
     }
-    if (previous.head.published() && previous.head < impl.manifest.floor) {
+    // The state before the first publication is below the floor as well.
+    if (previous.head < impl.manifest.floor) {
       return Error(ErrorCode::GenerationFloorViolation,
                    "the retained previous publication is below the durable generation floor and was refused")
           .with_subject(std::to_string(previous.head.value()));
     }
     if (previous.head.published()) {
-      CT_TRY(previous_path, impl.find_generation_path(previous.head));
+      CT_TRY(previous_path, impl.find_generation_path(previous.head, &previous.head_digest));
       const auto recovered = load_generation_file(previous_path);
       if (!recovered.has_value()) {
+        if (unreadable_now(recovered.error())) {
+          return recovered.error();
+        }
         return Error(ErrorCode::RecoveryUnavailable, "the retained previous publication could not be verified")
             .with_detail(recovered.error().to_string());
       }
@@ -1143,9 +1351,14 @@ Result<Store> Store::open(const StoreOptions& options) {
     }
     // The adopted publication keeps its own recorded commit sequence: an
     // adoption restores committed state and never invents a new value.
+    // The writer counters only ever grow, also across an adoption.
     const TopologyGeneration effective_floor = impl.manifest.floor;
+    const WriterEpoch last_epoch = std::max(impl.manifest.epoch, previous.epoch);
+    const WriterIncarnation last_incarnation = std::max(impl.manifest.incarnation, previous.incarnation);
     impl.manifest = previous;
     impl.manifest.floor = effective_floor;
+    impl.manifest.epoch = last_epoch;
+    impl.manifest.incarnation = last_incarnation;
     impl.open_state = StoreOpenState::Recovered;
     impl.recovering_manifest = true;
 
@@ -1156,18 +1369,7 @@ Result<Store> Store::open(const StoreOptions& options) {
     // verify is left in place even when it is not part of the adopted chain,
     // because it may be the committed state this recovery could not confirm.
     if (impl.writable) {
-      const auto names = internal::list_directory(impl.generations_path);
-      if (names.has_value()) {
-        for (const std::string& name : names.value()) {
-          if (!generation_of_file_name(name).has_value()) {
-            (void)impl.quarantine_generation(name);
-            continue;
-          }
-          if (!load_generation_file(join(impl.generations_path, name)).has_value()) {
-            (void)impl.quarantine_generation(name);
-          }
-        }
-      }
+      (void)impl.quarantine_unverifiable();
     }
   }
 
@@ -1178,12 +1380,19 @@ Result<Store> Store::open(const StoreOptions& options) {
     impl.manifest.incarnation = next_incarnation;
     // While repairing, the current manifest is the damaged one: it must never be
     // promoted into the previous-publication slot.
-    CT_TRYV(impl.write_manifest(impl.manifest, !impl.recovering_manifest, options.durable_flush));
+    CT_TRYV(impl.write_manifest(impl.manifest,
+                                impl.recovering_manifest ? PreviousRecord::Keep : PreviousRecord::Refresh,
+                                options.durable_flush));
     // The repaired manifest is committed, so the adopted state is authoritative
     // again: the store may publish, while still reporting Recovered rather than
     // Reopened so that "adopted" is never mistaken for "fresh".
     impl.recovering_manifest = false;
+    if (!floor_file_present) {
+      // The creation was interrupted before the floor was written.
+      CT_TRYV(impl.write_floor(impl.manifest.floor, options.durable_flush));
+    }
     impl.remove_staging_residue(nullptr);
+    impl.settle_attempt_records(options.durable_flush);
     // Best-effort removal of staging leftovers from an interrupted publication.
     // They are never read as authoritative content: a publication always writes
     // a fresh staging file and renames it into place.
@@ -1274,7 +1483,7 @@ Result<Topology> Store::head() const {
   // The head is never served from the manifest alone: the generation file is
   // re-read, integrity-checked, decoded and re-validated, and the recomputed
   // digest and generation number are required to agree with the manifest.
-  CT_TRY(path, impl_->find_generation_path(impl_->manifest.head));
+  CT_TRY(path, impl_->find_generation_path(impl_->manifest.head, &impl_->manifest.head_digest));
   CT_TRY(topology, load_generation_file(path));
   if (topology.digest() != impl_->manifest.head_digest) {
     return Error(ErrorCode::HeadCorrupt, "the head generation digest does not match the manifest");
@@ -1306,10 +1515,16 @@ Result<Topology> Store::load(TopologyGeneration generation) const {
                  "the generation is newer than the committed head and was never published")
         .with_subject(std::to_string(generation.value()));
   }
-  CT_TRY(path, impl_->find_generation_path(generation));
+  const std::optional<Digest> recorded = impl_->committed_digest(generation);
+  CT_TRY(path, impl_->find_generation_path(generation, recorded.has_value() ? &*recorded : nullptr));
   CT_TRY(topology, load_generation_file(path));
   if (topology.generation() != generation) {
     return Error(ErrorCode::HeadCorrupt, "the retained generation number does not match the requested generation")
+        .with_subject(std::to_string(generation.value()));
+  }
+  if (recorded.has_value() && topology.digest() != *recorded) {
+    return Error(ErrorCode::DigestMismatch,
+                 "the retained generation is not the one the store committed under this number")
         .with_subject(std::to_string(generation.value()));
   }
   return topology;
@@ -1329,6 +1544,9 @@ Result<std::vector<HistoryEntry>> Store::history() const {
   Digest newer_parent_digest{};
   bool has_newer = false;
   for (auto iterator = list.rbegin(); iterator != list.rend(); ++iterator) {
+    if (iterator->first > impl_->manifest.head) {
+      continue;  // never committed, so not part of the history
+    }
     HistoryEntry entry;
     entry.generation = iterator->first;
     entry.commit_sequence = impl_->recorded_commit_sequence(iterator->first);
@@ -1344,9 +1562,9 @@ Result<std::vector<HistoryEntry>> Store::history() const {
       if (has_newer) {
         entry.chain_verified = newer_parent == entry.generation && newer_parent_digest == entry.digest;
       } else {
-        // The newest retained generation has no newer neighbour inside the
-        // retention window; there is no link to break.
-        entry.chain_verified = true;
+        // The newest entry is held to the head record instead of a child.
+        entry.chain_verified =
+            entry.generation == impl_->manifest.head && entry.digest == impl_->manifest.head_digest;
       }
       newer_parent = topology.value().parent_generation();
       newer_parent_digest = topology.value().parent_digest();
@@ -1385,6 +1603,9 @@ Result<PublicationReceipt> Store::publish(const PublicationRequest& request) {
   }
 
   const Digest content_digest = mutation_content_digest(request.draft);
+  if (impl.unsettled_attempts) {
+    impl.settle_attempt_records(impl.options.durable_flush);
+  }
 
   // Idempotency is consulted before any authority check: a retry of an accepted
   // attempt returns the recorded outcome even when its authority and its base
@@ -1394,7 +1615,8 @@ Result<PublicationReceipt> Store::publish(const PublicationRequest& request) {
   if (record_present) {
     CT_TRY(bytes, internal::read_file(record_path, limits::kMaxIdempotencyRecordBytes));
     CT_TRY(record, parse_idempotency(bytes));
-    if (record.content_digest != content_digest) {
+    if (record.content_digest != content_digest &&
+        record.content_digest != internal::content_digest_as_listed(request.draft)) {
       return Error(ErrorCode::IdempotencyConflict, "the mutation identity was already used for different content")
           .with_subject(request.mutation.str());
     }
@@ -1404,7 +1626,8 @@ Result<PublicationReceipt> Store::publish(const PublicationRequest& request) {
     // A pending record means the previous attempt was interrupted before it
     // recorded its acceptance. It is a replay only when the store really did
     // commit that generation.
-    if (record.generation == impl.manifest.head && record.generation_digest == impl.manifest.head_digest) {
+    const std::optional<Digest> committed = impl.committed_digest(record.generation);
+    if (committed.has_value() && *committed == record.generation_digest) {
       record.state = IdempotencyState::Accepted;
       CT_TRY(replay_bytes, serialize_idempotency(record));
       CT_TRYV(impl.write_record_atomically(record_path, replay_bytes, impl.options.durable_flush));
@@ -1451,14 +1674,19 @@ Result<PublicationReceipt> Store::publish(const PublicationRequest& request) {
     // A file that claims the generation number being published but was never
     // committed (for example the residue of an interrupted publication) is
     // quarantined first, so that after this publication the number resolves to
-    // exactly one generation and no residue can shadow it.
-    const auto names = internal::list_directory(impl.generations_path);
-    if (names.has_value()) {
-      for (const std::string& name : names.value()) {
-        const auto number = generation_of_file_name(name);
-        if (number.has_value() && number.value() == next_generation) {
-          (void)impl.quarantine_generation(name);
-        }
+    // exactly one generation and no residue can shadow it. A folder that cannot
+    // be listed, a foreign file in it and a file that cannot be moved refuse the
+    // publication here, before anything is written.
+    CT_TRY(present, impl.list_generations());
+    for (const auto& entry : present) {
+      if (entry.first != next_generation) {
+        continue;
+      }
+      const std::string name = generation_file_name(entry.first, entry.second);
+      if (!impl.quarantine_generation(name)) {
+        return Error(ErrorCode::GenerationAlreadyExists,
+                     "a file that was never committed holds the generation number and cannot be moved aside")
+            .with_subject(name);
       }
     }
   }
@@ -1490,7 +1718,7 @@ Result<PublicationReceipt> Store::publish(const PublicationRequest& request) {
   fault_here(impl.options.enable_fault_injection, kCrashAfterGenerationRename,
              kCrashAfterGenerationRenamePublication);
 
-  const PublicationDurability durability =
+  PublicationDurability durability =
       impl.options.durable_flush ? PublicationDurability::Durable : PublicationDurability::NotDurable;
 
   // A pending record is written before the commit so that an interrupted
@@ -1527,37 +1755,54 @@ Result<PublicationReceipt> Store::publish(const PublicationRequest& request) {
   committed.parent_digest = impl.manifest.head_digest;
   committed.commit_sequence = next_commit_sequence;
   committed.retained = impl.retained_after(floor_candidate, next_generation, topology.digest(), next_commit_sequence);
-  CT_TRYV(impl.write_manifest(committed, true, impl.options.durable_flush));
+  if (const Result<void> written = impl.write_manifest(committed, PreviousRecord::Move, impl.options.durable_flush);
+      !written.has_value()) {
+    // The record can have been replaced although its flush was refused. What the
+    // file says is what every later open will find, so it decides.
+    const auto expected = serialize_manifest(committed);
+    const auto found = internal::read_file(impl.manifest_path(), limits::kMaxManifestBytes);
+    if (!expected.has_value() || !found.has_value() || expected.value() != found.value()) {
+      return written.error();
+    }
+    durability = PublicationDurability::NotDurable;
+    record.durability = durability;
+  }
   impl.manifest = committed;
 
+  // ---- committed: from here on nothing can turn the publication into a failure ----
+  // Everything below tidies up. What cannot be done now is done by the next
+  // publication or the next open.
   fault_here(impl.options.enable_fault_injection, kCrashBeforeFloor, kCrashBeforeFloorPublication);
-  CT_TRYV(impl.write_floor(floor_candidate, impl.options.durable_flush));
-
-  // Retire content outside the retention window; the head and its whole recorded
-  // window are always kept.
-  CT_TRY(present, impl.list_generations());
-  for (const auto& entry : present) {
-    if (entry.first >= floor_candidate) {
-      continue;
+  if (impl.write_floor(floor_candidate, impl.options.durable_flush).has_value()) {
+    // Retire content outside the retention window; the head and its whole
+    // recorded window are always kept, and nothing is retired before the floor
+    // that says so is durable.
+    if (const auto present = impl.list_generations(); present.has_value()) {
+      for (const auto& entry : present.value()) {
+        if (entry.first < floor_candidate) {
+          (void)internal::remove_file(impl.generation_path(entry.first, entry.second));
+        }
+      }
     }
-    CT_TRYV(internal::remove_file(impl.generation_path(entry.first, entry.second)));
   }
   impl.remove_staging_residue(nullptr);
 
   record.state = IdempotencyState::Accepted;
-  CT_TRY(accepted_bytes, serialize_idempotency(record));
-  CT_TRYV(impl.write_record_atomically(record_path, accepted_bytes, impl.options.durable_flush));
+  const auto accepted_bytes = serialize_idempotency(record);
+  impl.unsettled_attempts =
+      !accepted_bytes.has_value() ||
+      !impl.write_record_atomically(record_path, accepted_bytes.value(), impl.options.durable_flush).has_value();
   fault_here(impl.options.enable_fault_injection, kCrashAfterIdempotencyAccept,
              kCrashAfterIdempotencyAcceptPublication);
 
   // Bound the retained accepted-attempt records, evicting the oldest publication
   // first; the file name is a deterministic tie-break so the eviction order does
   // not depend on directory enumeration.
-  CT_TRY(records, internal::list_directory(impl.idempotency_path));
-  if (records.size() > impl.options.idempotency_retention) {
+  const auto records = internal::list_directory(impl.idempotency_path);
+  if (records.has_value() && records.value().size() > impl.options.idempotency_retention) {
     std::vector<std::pair<TopologyGeneration, std::string>> ordered;
-    ordered.reserve(records.size());
-    for (const std::string& name : records) {
+    ordered.reserve(records.value().size());
+    for (const std::string& name : records.value()) {
       const auto bytes = internal::read_file(join(impl.idempotency_path, name), limits::kMaxIdempotencyRecordBytes);
       if (!bytes.has_value()) {
         continue;
@@ -1574,9 +1819,10 @@ Result<PublicationReceipt> Store::publish(const PublicationRequest& request) {
       }
       return lhs.second < rhs.second;
     });
-    while (ordered.size() > impl.options.idempotency_retention) {
-      CT_TRYV(internal::remove_file(join(impl.idempotency_path, ordered.front().second)));
-      ordered.erase(ordered.begin());
+    const std::size_t evicted =
+        ordered.size() - std::min(ordered.size(), impl.options.idempotency_retention);
+    for (std::size_t index = 0; index < evicted; ++index) {
+      (void)internal::remove_file(join(impl.idempotency_path, ordered[index].second));
     }
   }
   const auto retained_records = internal::list_directory(impl.idempotency_path);
@@ -1654,7 +1900,7 @@ Result<VerifyReport> Store::verify(const VerifyOptions& options) const {
   CT_TRY(list, impl.list_generations());
   report.generations_present = list.size();
   if (impl.manifest.head.published()) {
-    const auto path = impl.find_generation_path(impl.manifest.head);
+    const auto path = impl.find_generation_path(impl.manifest.head, &impl.manifest.head_digest);
     if (!path.has_value()) {
       report.findings.push_back({VerifySeverity::Defect, "head_file_missing", "head", path.error().to_string()});
     } else {
@@ -1735,7 +1981,8 @@ Result<VerifyReport> Store::verify(const VerifyOptions& options) const {
                                    "a committed generation of the chain is not present in the store"});
         break;
       }
-      const auto topology = load_generation_file(located->second);
+      const auto named = impl.find_generation_path(cursor, &expected_digest);
+      const auto topology = load_generation_file(named.has_value() ? named.value() : located->second);
       if (!topology.has_value()) {
         chain_ok = false;
         report.findings.push_back({VerifySeverity::Defect, "generation_unverified",
@@ -1864,21 +2111,34 @@ Result<RecoveryReport> Store::recover(const RecoveryOptions& options) {
     report.head_after = impl.manifest.head;
     report.head_digest_after = impl.manifest.head_digest;
     report.explanation = "the store has published no generation; nothing was changed";
-    impl.remove_staging_residue(&report.residue_removed);
+    if (impl.writable) {
+      impl.remove_staging_residue(&report.residue_removed);
+    }
     return report;
   }
   {
-    const auto head_path = impl.find_generation_path(impl.manifest.head);
+    const auto head_path = impl.find_generation_path(impl.manifest.head, &impl.manifest.head_digest);
+    if (!head_path.has_value() && head_path.error().code() != ErrorCode::GenerationNotRetained) {
+      return head_path.error();
+    }
     if (head_path.has_value()) {
       const auto topology = load_generation_file(head_path.value());
-      if (topology.has_value() && topology.value().digest() == impl.manifest.head_digest) {
+      if (!topology.has_value() && unreadable_now(topology.error())) {
+        // Not being able to read the head now is no reason to give it up.
+        return topology.error();
+      }
+      if (topology.has_value() && topology.value().digest() == impl.manifest.head_digest &&
+          topology.value().generation() == impl.manifest.head) {
         report.outcome = RecoveryOutcome::NoAction;
         report.head_after = impl.manifest.head;
         report.head_digest_after = impl.manifest.head_digest;
         report.explanation = "the committed head verified; nothing was changed";
         // Staged content is never authoritative, so retiring it is not a change
-        // to committed state.
-        impl.remove_staging_residue(&report.residue_removed);
+        // to committed state. Behind a read-only handle it may be what another
+        // process is publishing right now.
+        if (impl.writable) {
+          impl.remove_staging_residue(&report.residue_removed);
+        }
         return report;
       }
     }
@@ -1898,14 +2158,14 @@ Result<RecoveryReport> Store::recover(const RecoveryOptions& options) {
         .with_detail(previous_bytes.error().to_string());
   }
   CT_TRY(previous, parse_manifest(previous_bytes.value()));
-  if (previous.head.published() && previous.head < impl.manifest.floor) {
+  if (previous.head < impl.manifest.floor) {
     report.floor_respected = false;
     return Error(ErrorCode::GenerationFloorViolation,
                  "the retained previous publication is below the durable generation floor and was refused")
         .with_subject(std::to_string(previous.head.value()));
   }
   if (previous.head.published()) {
-    CT_TRY(previous_path, impl.find_generation_path(previous.head));
+    CT_TRY(previous_path, impl.find_generation_path(previous.head, &previous.head_digest));
     const auto previous_topology = load_generation_file(previous_path);
     if (!previous_topology.has_value()) {
       return Error(ErrorCode::RecoveryUnavailable, "the retained previous publication could not be verified")
@@ -1927,33 +2187,21 @@ Result<RecoveryReport> Store::recover(const RecoveryOptions& options) {
   Manifest adopted = previous;
   CT_TRY(next_epoch, impl.manifest.epoch.next());
   adopted.epoch = next_epoch;
+  adopted.incarnation = std::max(impl.manifest.incarnation, previous.incarnation);
   adopted.floor = impl.manifest.floor;
-  CT_TRYV(impl.write_manifest(adopted, false, impl.options.durable_flush));
+  CT_TRYV(impl.write_manifest(adopted, PreviousRecord::Keep, impl.options.durable_flush));
   impl.manifest = adopted;
   impl.recovering_manifest = false;
   impl.open_state = StoreOpenState::Recovered;
   impl.remove_staging_residue(&report.residue_removed);
+  impl.settle_attempt_records(impl.options.durable_flush);
   report.steps.push_back("committed the adopted publication as the authoritative head");
   report.steps.push_back("advanced the mutation-authority epoch to fence the superseded writer");
 
   // Generation content that cannot be verified is moved aside, never deleted:
   // the evidence is preserved, and a later publication of the same generation
   // number cannot collide with residue that no version of the store could load.
-  std::size_t quarantined = 0;
-  const auto names = internal::list_directory(impl.generations_path);
-  if (names.has_value()) {
-    for (const std::string& name : names.value()) {
-      if (!generation_of_file_name(name).has_value()) {
-        if (impl.quarantine_generation(name)) {
-          ++quarantined;
-        }
-        continue;
-      }
-      if (!load_generation_file(join(impl.generations_path, name)).has_value() && impl.quarantine_generation(name)) {
-        ++quarantined;
-      }
-    }
-  }
+  const std::size_t quarantined = impl.quarantine_unverifiable();
   if (quarantined > 0) {
     report.steps.push_back("quarantined " + std::to_string(quarantined) +
                            " unverifiable generation file(s) instead of deleting evidence");

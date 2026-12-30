@@ -103,7 +103,10 @@ std::string describe(const char* value) { return std::string("\"") + value + "\"
 int run_all(const std::string& filter) {
   int executed = 0;
   for (TestCase& test : registry()) {
-    if (!filter.empty() && test.name.find(filter) == std::string::npos) {
+    // A filter that starts with '=' is the whole name of one test.
+    const bool wanted = filter.rfind('=', 0) == 0 ? test.name == filter.substr(1)
+                                                   : test.name.find(filter) != std::string::npos;
+    if (!wanted) {
       continue;
     }
     ++executed;
@@ -126,6 +129,10 @@ int run_all(const std::string& filter) {
   std::printf("\n%d test(s) executed, %d failing check(s), seed=%s\n", executed, g_failures,
               hex64(g_seed).c_str());
   std::fflush(stdout);
+  if (executed == 0) {
+    std::printf("no test matches the filter\n");
+    return 1;
+  }
   return g_failures == 0 ? 0 : 1;
 }
 
@@ -143,8 +150,10 @@ int main(int argc, char** argv) {
       filter = std::string(argument.substr(9));
     } else if (argument.rfind("--seed=", 0) == 0) {
       seed = std::strtoull(std::string(argument.substr(7)).c_str(), nullptr, 10);
+    } else if (argument == "--case" && index + 1 < argc) {
+      filter = "=" + std::string(argv[++index]);
     } else {
-      std::printf("usage: %s [--filter=<substring>] [--seed=<n>] [--list]\n", argv[0]);
+      std::printf("usage: %s [--case <test>] [--filter=<substring>] [--seed=<n>] [--list]\n", argv[0]);
       return 2;
     }
   }

@@ -46,6 +46,11 @@ std::vector<std::uint32_t> sorted_slots(const std::vector<Record>& records, Key 
 
 Result<Topology> Topology::create(TopologyGeneration generation, TopologyGeneration parent_generation,
                                   const Digest& parent_digest, const TopologyDraft& draft) {
+  return assemble(generation, parent_generation, parent_digest, draft, false);
+}
+
+Result<Topology> Topology::assemble(TopologyGeneration generation, TopologyGeneration parent_generation,
+                                    const Digest& parent_digest, const TopologyDraft& draft, bool stored) {
   if (!generation.published()) {
     return Error(ErrorCode::InvalidArgument,
                  "a published generation starts at 1; generation 0 means no topology published yet");
@@ -65,7 +70,7 @@ Result<Topology> Topology::create(TopologyGeneration generation, TopologyGenerat
                  "a first generation must not bind a parent digest");
   }
 
-  CT_TRY(tables, internal::validate_and_order(draft));
+  CT_TRY(tables, internal::validate_and_order(draft, stored));
 
   Topology topology;
   topology.header_.schema_version = kCanonicalSchemaVersion;
@@ -324,8 +329,8 @@ Result<Topology> Topology::decode(std::string_view bytes) {
   draft.aliases = decoded.tables.aliases;
   draft.changeovers = decoded.tables.changeovers;
 
-  CT_TRY(topology, create(decoded.header.generation, decoded.header.parent_generation,
-                          decoded.header.parent_digest, draft));
+  CT_TRY(topology, assemble(decoded.header.generation, decoded.header.parent_generation,
+                            decoded.header.parent_digest, draft, true));
 
   // Canonical fixed point: a decoded image re-encodes to exactly the bytes it was
   // decoded from. A difference means the input was not a canonical image of the
@@ -354,7 +359,7 @@ std::string Topology::render_text() const {
   out += "facility ";
   out += std::string(to_token(header_.facility.kind));
   out += ':';
-  out += header_.facility.identity;
+  out += internal::printable_identity(header_.facility.identity);
   out += '@';
   out += std::to_string(header_.facility.generation.value());
   out += '\n';
@@ -375,7 +380,7 @@ std::string Topology::render_text() const {
     out += " subject=";
     out += std::string(to_token(binding.subject.kind));
     out += ':';
-    out += binding.subject.identity;
+    out += internal::printable_identity(binding.subject.identity);
     out += " generation=";
     out += std::to_string(binding.generation.value());
     out += " observation=";

@@ -257,9 +257,9 @@ TraversalResult traverse(const GraphIndex& graph, std::uint32_t origin, std::spa
   seen[origin] = 1;
   std::vector<std::uint32_t> frontier;
   frontier.push_back(origin);
-  std::vector<std::uint32_t> next;
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> level;  // (node, the edge that reached it first)
   for (std::size_t depth = 0; depth < max_depth && !frontier.empty(); ++depth) {
-    next.clear();
+    level.clear();
     for (const std::uint32_t node : frontier) {
       const std::span<const std::uint32_t> adjacent =
           follow_in ? graph.in_edges(node) : graph.out_edges(node);
@@ -272,19 +272,23 @@ TraversalResult traverse(const GraphIndex& graph, std::uint32_t origin, std::spa
         if (other == kNoNode || seen[other] != 0) {
           continue;
         }
-        if (result.visited.size() >= max_nodes) {
-          result.truncated = true;
-          return result;
-        }
         seen[other] = 1;
-        result.visited.push_back(other);
-        result.depth.push_back(static_cast<std::uint32_t>(depth + 1));
-        result.via_edge.push_back(edge_index);
-        next.push_back(other);
+        level.emplace_back(other, edge_index);
       }
     }
-    std::sort(next.begin(), next.end());
-    frontier.swap(next);
+    // Ascending within the level, so the order does not depend on edge names.
+    std::sort(level.begin(), level.end());
+    frontier.clear();
+    for (const auto& [other, edge_index] : level) {
+      if (result.visited.size() >= max_nodes) {
+        result.truncated = true;
+        return result;
+      }
+      result.visited.push_back(other);
+      result.depth.push_back(static_cast<std::uint32_t>(depth + 1));
+      result.via_edge.push_back(edge_index);
+      frontier.push_back(other);
+    }
   }
   if (!frontier.empty()) {
     result.truncated = true;

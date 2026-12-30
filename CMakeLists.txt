@@ -80,6 +80,11 @@ endif()
 # Library
 # ---------------------------------------------------------------------------
 
+if(BUILD_SHARED_LIBS AND WIN32)
+  # Windows looks for the library beside the program.
+  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
+endif()
+
 add_library(cooling_topology
   src/version.cpp
   src/result.cpp
@@ -101,6 +106,10 @@ add_library(cooling_topology
   src/file_ops.cpp
   src/store.cpp)
 add_library(dccp::cooling_topology ALIAS cooling_topology)
+if(BUILD_SHARED_LIBS AND WIN32)
+  # The headers mark nothing for export; without this there is no import library.
+  set_target_properties(cooling_topology PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+endif()
 
 target_compile_features(cooling_topology PUBLIC cxx_std_20)
 target_include_directories(cooling_topology
@@ -158,8 +167,10 @@ if(COOLING_TOPOLOGY_BUILD_TESTS)
   add_library(cooling_topology_test_support STATIC
     tests/test_main.cpp
     tests/child_process.cpp)
+  # The tests wait in threads, which needs the thread library with some toolchains.
+  find_package(Threads REQUIRED)
   target_link_libraries(cooling_topology_test_support
-    PUBLIC dccp::cooling_topology cooling_topology_warnings cooling_topology_sanitizers)
+    PUBLIC dccp::cooling_topology cooling_topology_warnings cooling_topology_sanitizers Threads::Threads)
   target_include_directories(cooling_topology_test_support
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tests
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -211,6 +222,10 @@ if(COOLING_TOPOLOGY_BUILD_BENCHMARKS)
   target_link_libraries(cooling_topology_benchmarks
     PRIVATE dccp::cooling_topology cooling_topology_warnings cooling_topology_sanitizers)
   set_target_properties(cooling_topology_benchmarks PROPERTIES CXX_EXTENSIONS OFF)
+endif()
+
+if(COOLING_TOPOLOGY_BUILD_TESTS)
+  add_subdirectory(tests/contract)
 endif()
 
 # ---------------------------------------------------------------------------
